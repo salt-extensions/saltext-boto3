@@ -344,14 +344,220 @@ def test_private_ips_absent_unassign_failed(mock_salt):
     assert ret["result"] is False
 
 
-def test_launch_template_present_already_exists(mock_salt):
-    with mock_salt(
-        boto3_ec2, {"boto3_ec2.describe_launch_templates": [{"LaunchTemplateName": "lt"}]}
-    ):
+_LT_EXISTS = [{"LaunchTemplateName": "lt"}]
+_IMDS = {"HttpTokens": "required", "HttpPutResponseHopLimit": 2}
+
+
+def _lt_version(number, data):
+    return [{"VersionNumber": number, "LaunchTemplateData": data}]
+
+
+def test_launch_template_present_no_data_only_checks_existence(mock_salt):
+    # Without data arguments, an existing template is left alone (no empty version).
+    with mock_salt(boto3_ec2, {"boto3_ec2.describe_launch_templates": _LT_EXISTS}):
         ret = boto3_ec2.launch_template_present("lt")
     assert ret["result"] is True
     assert "already present" in ret["comment"]
     assert not ret["changes"]
+
+
+def test_launch_template_present_up_to_date(mock_salt):
+    # AWS echoes extra metadata defaults and returns the hop limit as-is; neither is drift.
+    current = {
+        "MetadataOptions": {
+            "HttpTokens": "required",
+            "HttpPutResponseHopLimit": 2,
+            "HttpEndpoint": "enabled",
+        },
+        "SecurityGroupIds": ["sg-2", "sg-1"],
+    }
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": _lt_version(3, current),
+    }
+    with mock_salt(boto3_ec2, salt_map) as mocks:
+        ret = boto3_ec2.launch_template_present(
+            "lt", metadata_options=_IMDS, security_groups=["sg-1", "sg-2"]
+        )
+    assert ret["result"] is True
+    assert "up to date (version 3)" in ret["comment"]
+    assert not ret["changes"]
+    assert mocks["boto3_ec2.describe_launch_template_versions"].call_args.kwargs["versions"] == [
+        "$Default"
+    ]
+
+
+def test_launch_template_present_new_version_on_drift(mock_salt):
+    current = {"MetadataOptions": {"HttpTokens": "required", "HttpPutResponseHopLimit": 1}}
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": _lt_version(1, current),
+        "boto3_ec2.create_launch_template_version": {"VersionNumber": 2},
+        "boto3_ec2.modify_launch_template": {"LaunchTemplateName": "lt"},
+    }
+    with mock_salt(boto3_ec2, salt_map) as mocks:
+        ret = boto3_ec2.launch_template_present("lt", metadata_options=_IMDS)
+    assert ret["result"] is True
+    assert ret["changes"]["old"] == {"version": 1}
+    assert ret["changes"]["new"] == {"version": 2}
+    assert ret["changes"]["diff"]["MetadataOptions"]["new"] == _IMDS
+    assert "set as default" in ret["comment"]
+    create = mocks["boto3_ec2.create_launch_template_version"]
+    assert create.call_args.kwargs["metadata_options"] == _IMDS
+    mocks["boto3_ec2.modify_launch_template"].assert_called_once()
+    assert mocks["boto3_ec2.modify_launch_template"].call_args.kwargs["default_version"] == 2
+
+
+def test_launch_template_present_removed_setting_is_drift(mock_salt):
+    current = {"MetadataOptions": _IMDS, "KeyName": "old-key"}
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": _lt_version(1, current),
+    }
+    with mock_salt(boto3_ec2, salt_map, test=True):
+        ret = boto3_ec2.launch_template_present("lt", metadata_options=_IMDS)
+    assert ret["result"] is None
+    assert ret["changes"]["diff"] == {"KeyName": {"old": "old-key", "new": None}}
+
+
+def test_launch_template_present_user_data_drift_is_masked(mock_salt):
+    current = {"UserData": "b2xk"}  # "old"
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": _lt_version(1, current),
+    }
+    with mock_salt(boto3_ec2, salt_map, test=True):
+        ret = boto3_ec2.launch_template_present("lt", user_data="new")
+    assert ret["changes"]["diff"]["UserData"] == {
+        "old": "<user data>",
+        "new": "<changed user data>",
+    }
+
+
+def test_launch_template_present_same_user_data_no_drift(mock_salt):
+    current = {"UserData": "b2xk"}  # "old"
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": _lt_version(1, current),
+    }
+    with mock_salt(boto3_ec2, salt_map):
+        ret = boto3_ec2.launch_template_present("lt", user_data="old")
+    assert ret["result"] is True
+    assert not ret["changes"]
+
+
+def test_launch_template_present_drift_test_mode(mock_salt):
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": _lt_version(4, {}),
+    }
+    # create_launch_template_version isn't mocked, so calling it would raise.
+    with mock_salt(boto3_ec2, salt_map, test=True):
+        ret = boto3_ec2.launch_template_present("lt", metadata_options=_IMDS)
+    assert ret["result"] is None
+    assert "replacing version 4" in ret["comment"]
+    assert ret["changes"]["diff"]["MetadataOptions"]["new"] == _IMDS
+
+
+def test_launch_template_present_no_set_default_compares_latest(mock_salt):
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": _lt_version(5, {}),
+        "boto3_ec2.create_launch_template_version": {"VersionNumber": 6},
+    }
+    with mock_salt(boto3_ec2, salt_map) as mocks:
+        ret = boto3_ec2.launch_template_present("lt", metadata_options=_IMDS, set_default=False)
+    assert ret["result"] is True
+    assert ret["changes"]["new"] == {"version": 6}
+    assert mocks["boto3_ec2.describe_launch_template_versions"].call_args.kwargs["versions"] == [
+        "$Latest"
+    ]
+    assert "set as default" not in ret["comment"]
+
+
+def test_launch_template_present_versions_error(mock_salt):
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": {"error": "AccessDenied"},
+    }
+    with mock_salt(boto3_ec2, salt_map):
+        ret = boto3_ec2.launch_template_present("lt", metadata_options=_IMDS)
+    assert ret["result"] is False
+    assert "versions" in ret["comment"]
+
+
+def test_launch_template_present_create_version_error(mock_salt):
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": _lt_version(1, {}),
+        "boto3_ec2.create_launch_template_version": {"error": "AccessDenied"},
+    }
+    with mock_salt(boto3_ec2, salt_map):
+        ret = boto3_ec2.launch_template_present("lt", metadata_options=_IMDS)
+    assert ret["result"] is False
+    assert "Error creating a version" in ret["comment"]
+
+
+def test_launch_template_present_set_default_error(mock_salt):
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": _lt_version(1, {}),
+        "boto3_ec2.create_launch_template_version": {"VersionNumber": 2},
+        "boto3_ec2.modify_launch_template": {"error": "AccessDenied"},
+    }
+    with mock_salt(boto3_ec2, salt_map):
+        ret = boto3_ec2.launch_template_present("lt", metadata_options=_IMDS)
+    assert ret["result"] is False
+    assert ret["changes"]["new"] == {"version": 2}
+    assert "couldn't make it the default" in ret["comment"]
+
+
+def test_launch_template_present_not_found_error_creates(mock_salt):
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": {
+            "error": "InvalidLaunchTemplateName.NotFoundException: missing"
+        },
+        "boto3_ec2.create_launch_template": {"LaunchTemplateName": "lt"},
+    }
+    with mock_salt(boto3_ec2, salt_map):
+        ret = boto3_ec2.launch_template_present("lt", metadata_options=_IMDS)
+    assert ret["result"] is True
+    assert "created" in ret["comment"]
+
+
+def test_launch_template_present_create_error(mock_salt):
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": [],
+        "boto3_ec2.create_launch_template": {"error": "AccessDenied"},
+    }
+    with mock_salt(boto3_ec2, salt_map):
+        ret = boto3_ec2.launch_template_present("lt", metadata_options=_IMDS)
+    assert ret["result"] is False
+    assert "Error creating launch template" in ret["comment"]
+
+
+def test_launch_template_present_missing_version(mock_salt):
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": _LT_EXISTS,
+        "boto3_ec2.describe_launch_template_versions": [],
+    }
+    with mock_salt(boto3_ec2, salt_map):
+        ret = boto3_ec2.launch_template_present("lt", metadata_options=_IMDS)
+    assert ret["result"] is False
+    assert "has no $Default version" in ret["comment"]
+
+
+def test_launch_template_present_create_race(mock_salt):
+    salt_map = {
+        "boto3_ec2.describe_launch_templates": [],
+        "boto3_ec2.create_launch_template": {
+            "error": "InvalidLaunchTemplateName.AlreadyExistsException: exists"
+        },
+    }
+    with mock_salt(boto3_ec2, salt_map):
+        ret = boto3_ec2.launch_template_present("lt")
+    assert ret["result"] is False
+    assert "run the state again" in ret["comment"]
 
 
 def test_launch_template_present_creates(mock_salt):
@@ -362,10 +568,15 @@ def test_launch_template_present_creates(mock_salt):
             "LaunchTemplateName": "lt",
         },
     }
-    with mock_salt(boto3_ec2, salt_map):
-        ret = boto3_ec2.launch_template_present("lt", image_id="ami-123", instance_type="t3.medium")
+    with mock_salt(boto3_ec2, salt_map) as salt_map_mocks:
+        ret = boto3_ec2.launch_template_present(
+            "lt", metadata_options=_IMDS, tags={"team": "infra"}
+        )
     assert ret["result"] is True
     assert ret["changes"]["new"]
+    kwargs = salt_map_mocks["boto3_ec2.create_launch_template"].call_args.kwargs
+    assert kwargs["metadata_options"] == _IMDS
+    assert kwargs["tags"] == {"team": "infra"}
 
 
 def test_launch_template_present_test_mode(mock_salt):

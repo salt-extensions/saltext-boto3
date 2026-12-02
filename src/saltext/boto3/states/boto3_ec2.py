@@ -99,6 +99,8 @@ from salt.exceptions import CommandExecutionError
 from salt.exceptions import SaltInvocationError
 from salt.utils import dictupdate
 
+from saltext.boto3.utils import boto3_launch_template
+
 log = logging.getLogger(__name__)
 
 
@@ -2276,19 +2278,35 @@ def launch_template_present(
     security_groups=None,
     user_data=None,
     block_device_mappings=None,
+    metadata_options=None,
+    tag_specifications=None,
+    launch_template_data=None,
+    version_description=None,
+    tags=None,
+    set_default=True,
     region=None,
     key=None,
     keyid=None,
     profile=None,
 ):
     """
-    Ensure a launch template exists. Creates it if absent; no-ops if already present.
+    Ensure a launch template exists with the given data.
+
+    Creates the template if it's absent. If it exists and its default version
+    (``$Latest`` when ``set_default`` is False) differs from the given data, creates
+    a new version from the given data alone and, with ``set_default``, makes it the
+    default. Settings not given here are left out of the new version. Nested dicts
+    such as ``metadata_options`` only compare the keys given, so values AWS fills
+    in itself don't count as drift. ``tags`` and ``version_description`` don't
+    count as drift; ``tags`` only applies when the template is created. With no
+    data arguments at all, the state only checks that the template exists.
 
     name (str):
         The name of the launch template.
 
     image_id (str, optional):
-        The AMI ID to use.
+        The AMI ID to use. Leave unset for an EKS managed nodegroup that keeps its
+        ``amiType``.
 
     instance_type (str, optional):
         The instance type (e.g. ``t3.medium``).
@@ -2300,10 +2318,30 @@ def launch_template_present(
         A list of security group IDs.
 
     user_data (str, optional):
-        User data script (plain text; base64-encoded automatically).
+        User data (plain text; base64-encoded automatically).
 
     block_device_mappings (list, optional):
-        A list of block device mapping dicts.
+        A list of block device mapping dicts, in EC2 API form.
+
+    metadata_options (dict, optional):
+        Instance metadata options in EC2 API form, e.g.
+        ``{"HttpTokens": "required", "HttpPutResponseHopLimit": 2}``.
+
+    tag_specifications (list, optional):
+        Tags applied to resources launched from the template, in EC2 API form.
+
+    launch_template_data (dict, optional):
+        Any other ``LaunchTemplateData`` keys, in EC2 API form. The arguments above
+        override matching keys.
+
+    version_description (str, optional):
+        A description for a version this state creates.
+
+    tags (dict, optional):
+        Tags for the launch template itself, applied at creation.
+
+    set_default (bool, optional):
+        Make a new version the default. Defaults to True.
 
     region (str, optional):
         The AWS region to use.
@@ -2323,20 +2361,40 @@ def launch_template_present(
 
         my-launch-template:
           boto3_ec2.launch_template_present:
-            - image_id: ami-0abcdef1234567890
-            - instance_type: t3.medium
+            - metadata_options:
+                HttpTokens: required
+                HttpPutResponseHopLimit: 2
+            - security_groups:
+              - sg-0123456789abcdef0
+            - user_data: |
+                #!/bin/bash
+                echo hello
             - profile: my-profile
 
     .. versionadded:: 1.2.0
+
+    .. versionchanged:: 2.1.0
+        Creates a new version when the data differs, instead of only checking that
+        the template exists. Added ``metadata_options``, ``tag_specifications``,
+        ``launch_template_data``, ``version_description``, ``tags`` and
+        ``set_default``.
     """
     ret = {"name": name, "changes": {}, "result": True, "comment": ""}
+    conn_args = {"region": region, "key": key, "keyid": keyid, "profile": profile}
+    data_args = {
+        "image_id": image_id,
+        "instance_type": instance_type,
+        "key_name": key_name,
+        "security_groups": security_groups,
+        "user_data": user_data,
+        "block_device_mappings": block_device_mappings,
+        "metadata_options": metadata_options,
+        "tag_specifications": tag_specifications,
+        "launch_template_data": launch_template_data,
+    }
 
     existing = __salt__["boto3_ec2.describe_launch_templates"](
-        launch_template_names=[name],
-        region=region,
-        key=key,
-        keyid=keyid,
-        profile=profile,
+        launch_template_names=[name], **conn_args
     )
 
     if isinstance(existing, dict) and existing.get("error"):
@@ -2346,39 +2404,101 @@ def launch_template_present(
             return ret
         existing = []
 
-    if existing:
+    if not existing:
+        if __opts__["test"]:
+            ret["result"] = None
+            ret["comment"] = f"Launch template {name} would be created."
+            return ret
+
+        result = __salt__["boto3_ec2.create_launch_template"](
+            name=name,
+            version_description=version_description,
+            tags=tags,
+            **data_args,
+            **conn_args,
+        )
+        if isinstance(result, dict) and result.get("error"):
+            ret["result"] = False
+            if "InvalidLaunchTemplateName.AlreadyExistsException" in str(result["error"]):
+                ret["comment"] = (
+                    f"Launch template {name} was created by something else while this state "
+                    "ran; run the state again to check its data."
+                )
+            else:
+                ret["comment"] = f"Error creating launch template {name}: {result['error']}"
+            return ret
+
+        ret["changes"]["new"] = result
+        ret["comment"] = f"Launch template {name} created."
+        return ret
+
+    desired = boto3_launch_template.build_data(**data_args)
+    if not desired:
         ret["comment"] = f"Launch template {name} already present."
+        return ret
+
+    compare_to = "$Default" if set_default else "$Latest"
+    versions = __salt__["boto3_ec2.describe_launch_template_versions"](
+        name, versions=[compare_to], **conn_args
+    )
+    if isinstance(versions, dict) and versions.get("error"):
+        ret["result"] = False
+        ret["comment"] = f"Error describing launch template {name} versions: {versions['error']}"
+        return ret
+    if not versions:
+        ret["result"] = False
+        ret["comment"] = f"Launch template {name} has no {compare_to} version."
+        return ret
+
+    current = versions[0]
+    current_version = current.get("VersionNumber")
+    diff = boto3_launch_template.diff_data(desired, current.get("LaunchTemplateData", {}))
+
+    if not diff:
+        ret["comment"] = f"Launch template {name} is up to date (version {current_version})."
         return ret
 
     if __opts__["test"]:
         ret["result"] = None
-        ret["comment"] = f"Launch template {name} would be created."
+        ret["changes"] = {"diff": diff}
+        ret["comment"] = (
+            f"Launch template {name} would get a new version "
+            f"(replacing version {current_version})."
+        )
         return ret
 
-    result = __salt__["boto3_ec2.create_launch_template"](
-        name=name,
-        image_id=image_id,
-        instance_type=instance_type,
-        key_name=key_name,
-        security_groups=security_groups,
-        user_data=user_data,
-        block_device_mappings=block_device_mappings,
-        region=region,
-        key=key,
-        keyid=keyid,
-        profile=profile,
+    result = __salt__["boto3_ec2.create_launch_template_version"](
+        name,
+        version_description=version_description,
+        **data_args,
+        **conn_args,
     )
-
     if isinstance(result, dict) and result.get("error"):
-        if "InvalidLaunchTemplateName.AlreadyExistsException" in str(result["error"]):
-            ret["comment"] = f"Launch template {name} already present."
-            return ret
         ret["result"] = False
-        ret["comment"] = f"Error creating launch template {name}: {result['error']}"
+        ret["comment"] = f"Error creating a version of launch template {name}: {result['error']}"
         return ret
 
-    ret["changes"]["new"] = result
-    ret["comment"] = f"Launch template {name} created."
+    new_version = result.get("VersionNumber")
+    ret["changes"] = {
+        "old": {"version": current_version},
+        "new": {"version": new_version},
+        "diff": diff,
+    }
+
+    if set_default:
+        modified = __salt__["boto3_ec2.modify_launch_template"](
+            name, default_version=new_version, **conn_args
+        )
+        if isinstance(modified, dict) and modified.get("error"):
+            ret["result"] = False
+            ret["comment"] = (
+                f"Created version {new_version} of launch template {name}, but couldn't "
+                f"make it the default: {modified['error']}"
+            )
+            return ret
+        ret["comment"] = f"Launch template {name} version {new_version} created and set as default."
+    else:
+        ret["comment"] = f"Launch template {name} version {new_version} created."
     return ret
 
 
