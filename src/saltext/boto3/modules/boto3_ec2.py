@@ -48,7 +48,6 @@ as a passed in dict, or as a string to pull from pillars or minion config:
 .. versionadded:: 1.0.0
 """
 
-import base64
 import logging
 import os
 import time
@@ -58,6 +57,7 @@ import salt.utils.json
 from salt.exceptions import CommandExecutionError
 from salt.exceptions import SaltInvocationError
 
+from saltext.boto3.utils import boto3_launch_template
 from saltext.boto3.utils import boto3mod
 
 try:
@@ -3216,40 +3216,36 @@ def require_imdsv2(instance_id, region=None, key=None, keyid=None, profile=None)
     )
 
 
-def _base64_encode(data):
-    """
-    Base64-encode a string or bytes value for use in EC2 API calls (e.g. UserData).
-    """
-    if not data:
-        return None
-    if isinstance(data, str):
-        data = data.encode("utf-8")
-    return base64.b64encode(data).decode("utf-8")
-
-
 def create_launch_template(
     name,
-    image_id,
-    instance_type,
+    image_id=None,
+    instance_type=None,
     key_name=None,
     security_groups=None,
     user_data=None,
     block_device_mappings=None,
+    metadata_options=None,
+    tag_specifications=None,
+    launch_template_data=None,
+    version_description=None,
+    tags=None,
     region=None,
     key=None,
     keyid=None,
     profile=None,
 ):
     """
-    Create an EC2 launch template.
+    Create an EC2 launch template. Returns the ``LaunchTemplate`` dict, or
+    ``{"error": ...}``.
 
     name (str):
         The name of the launch template.
 
-    image_id (str):
-        The ID of the AMI to use.
+    image_id (str, optional):
+        The ID of the AMI to use. Leave unset for an EKS managed nodegroup that
+        keeps its ``amiType``.
 
-    instance_type (str):
+    instance_type (str, optional):
         The instance type (e.g. ``t3.medium``).
 
     key_name (str, optional):
@@ -3259,10 +3255,28 @@ def create_launch_template(
         A list of security group IDs.
 
     user_data (str, optional):
-        User data script (plain text; base64-encoded automatically).
+        User data (plain text; base64-encoded automatically).
 
     block_device_mappings (list, optional):
-        A list of block device mapping dicts.
+        A list of block device mapping dicts, in EC2 API form.
+
+    metadata_options (dict, optional):
+        Instance metadata options in EC2 API form, e.g.
+        ``{"HttpTokens": "required", "HttpPutResponseHopLimit": 2}``.
+
+    tag_specifications (list, optional):
+        Tags applied to resources launched from the template, in EC2 API form, e.g.
+        ``[{"ResourceType": "instance", "Tags": [{"Key": "k", "Value": "v"}]}]``.
+
+    launch_template_data (dict, optional):
+        Any other ``LaunchTemplateData`` keys, in EC2 API form. The arguments above
+        override matching keys.
+
+    version_description (str, optional):
+        A description of the first version.
+
+    tags (dict, optional):
+        Tags for the launch template itself.
 
     region (str, optional):
         The AWS region to use.
@@ -3281,26 +3295,250 @@ def create_launch_template(
     .. code-block:: bash
 
         salt myminion boto3_ec2.create_launch_template my-lt ami-12345678 t3.medium profile=myprofile
+        salt myminion boto3_ec2.create_launch_template my-lt metadata_options='{"HttpTokens": "required", "HttpPutResponseHopLimit": 2}'
 
     .. versionadded:: 1.2.0
+
+    .. versionchanged:: 2.1.0
+        ``image_id`` and ``instance_type`` are optional. Added ``metadata_options``,
+        ``tag_specifications``, ``launch_template_data``, ``version_description``
+        and ``tags``.
     """
     conn = _get_conn("ec2", region=region, key=key, keyid=keyid, profile=profile)
-    launch_template_data = {
-        k: v
-        for k, v in {
-            "ImageId": image_id,
-            "InstanceType": instance_type,
-            "KeyName": key_name,
-            "SecurityGroupIds": security_groups,
-            "UserData": _base64_encode(user_data),
-            "BlockDeviceMappings": block_device_mappings,
-        }.items()
-        if v is not None
+    params = {
+        "LaunchTemplateName": name,
+        "LaunchTemplateData": boto3_launch_template.build_data(
+            image_id=image_id,
+            instance_type=instance_type,
+            key_name=key_name,
+            security_groups=security_groups,
+            user_data=user_data,
+            block_device_mappings=block_device_mappings,
+            metadata_options=metadata_options,
+            tag_specifications=tag_specifications,
+            launch_template_data=launch_template_data,
+        ),
     }
+    if version_description:
+        params["VersionDescription"] = version_description
+    if tags:
+        params["TagSpecifications"] = [
+            {
+                "ResourceType": "launch-template",
+                "Tags": [{"Key": k, "Value": str(v)} for k, v in tags.items()],
+            }
+        ]
     try:
-        resp = conn.create_launch_template(
-            LaunchTemplateName=name,
-            LaunchTemplateData=launch_template_data,
+        resp = conn.create_launch_template(**params)
+        return resp.get("LaunchTemplate", {})
+    except ClientError as e:
+        return {"error": boto3mod.get_error(e)}
+
+
+def create_launch_template_version(
+    name,
+    image_id=None,
+    instance_type=None,
+    key_name=None,
+    security_groups=None,
+    user_data=None,
+    block_device_mappings=None,
+    metadata_options=None,
+    tag_specifications=None,
+    launch_template_data=None,
+    version_description=None,
+    source_version=None,
+    region=None,
+    key=None,
+    keyid=None,
+    profile=None,
+):
+    """
+    Create a new version of an existing EC2 launch template. It doesn't become the
+    default version; see modify_launch_template. Returns the
+    ``LaunchTemplateVersion`` dict, or ``{"error": ...}``.
+
+    name (str):
+        The name of the launch template.
+
+    image_id (str, optional):
+        The ID of the AMI to use. Leave unset for an EKS managed nodegroup that
+        keeps its ``amiType``.
+
+    instance_type (str, optional):
+        The instance type (e.g. ``t3.medium``).
+
+    key_name (str, optional):
+        The name of the key pair.
+
+    security_groups (list, optional):
+        A list of security group IDs.
+
+    user_data (str, optional):
+        User data (plain text; base64-encoded automatically).
+
+    block_device_mappings (list, optional):
+        A list of block device mapping dicts, in EC2 API form.
+
+    metadata_options (dict, optional):
+        Instance metadata options in EC2 API form, e.g.
+        ``{"HttpTokens": "required", "HttpPutResponseHopLimit": 2}``.
+
+    tag_specifications (list, optional):
+        Tags applied to resources launched from the template, in EC2 API form, e.g.
+        ``[{"ResourceType": "instance", "Tags": [{"Key": "k", "Value": "v"}]}]``.
+
+    launch_template_data (dict, optional):
+        Any other ``LaunchTemplateData`` keys, in EC2 API form. The arguments above
+        override matching keys.
+
+    version_description (str, optional):
+        A description of the new version.
+
+    source_version (str, optional):
+        A version number, ``$Latest`` or ``$Default`` to start from. Without it, the
+        new version contains only the data given here.
+
+    region (str, optional):
+        The AWS region to use.
+
+    key (str, optional):
+        The AWS secret access key.
+
+    keyid (str, optional):
+        The AWS access key ID.
+
+    profile (str, optional):
+        The profile to use for AWS credentials.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt myminion boto3_ec2.create_launch_template_version my-lt metadata_options='{"HttpTokens": "required"}' source_version='$Default'
+
+    .. versionadded:: 2.1.0
+    """
+    conn = _get_conn("ec2", region=region, key=key, keyid=keyid, profile=profile)
+    params = {
+        "LaunchTemplateName": name,
+        "LaunchTemplateData": boto3_launch_template.build_data(
+            image_id=image_id,
+            instance_type=instance_type,
+            key_name=key_name,
+            security_groups=security_groups,
+            user_data=user_data,
+            block_device_mappings=block_device_mappings,
+            metadata_options=metadata_options,
+            tag_specifications=tag_specifications,
+            launch_template_data=launch_template_data,
+        ),
+    }
+    if version_description:
+        params["VersionDescription"] = version_description
+    if source_version is not None:
+        params["SourceVersion"] = str(source_version)
+    try:
+        resp = conn.create_launch_template_version(**params)
+        return resp.get("LaunchTemplateVersion", {})
+    except ClientError as e:
+        return {"error": boto3mod.get_error(e)}
+
+
+def describe_launch_template_versions(
+    name,
+    versions=None,
+    region=None,
+    key=None,
+    keyid=None,
+    profile=None,
+):
+    """
+    Describe versions of an EC2 launch template. Returns a list of
+    ``LaunchTemplateVersion`` dicts (all versions when ``versions`` is unset), or
+    ``{"error": ...}``.
+
+    name (str):
+        The name of the launch template.
+
+    versions (list, optional):
+        Version numbers, ``$Latest`` or ``$Default`` to describe.
+
+    region (str, optional):
+        The AWS region to use.
+
+    key (str, optional):
+        The AWS secret access key.
+
+    keyid (str, optional):
+        The AWS access key ID.
+
+    profile (str, optional):
+        The profile to use for AWS credentials.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt myminion boto3_ec2.describe_launch_template_versions my-lt versions='["$Default"]'
+
+    .. versionadded:: 2.1.0
+    """
+    conn = _get_conn("ec2", region=region, key=key, keyid=keyid, profile=profile)
+    params = {"LaunchTemplateName": name}
+    if versions:
+        params["Versions"] = [str(v) for v in versions]
+    try:
+        result = []
+        for page in conn.get_paginator("describe_launch_template_versions").paginate(**params):
+            result.extend(page.get("LaunchTemplateVersions", []))
+        return result
+    except ClientError as e:
+        return {"error": boto3mod.get_error(e)}
+
+
+def modify_launch_template(
+    name,
+    default_version,
+    region=None,
+    key=None,
+    keyid=None,
+    profile=None,
+):
+    """
+    Set the default version of an EC2 launch template. Returns the
+    ``LaunchTemplate`` dict, or ``{"error": ...}``.
+
+    name (str):
+        The name of the launch template.
+
+    default_version (str):
+        The version number to make the default.
+
+    region (str, optional):
+        The AWS region to use.
+
+    key (str, optional):
+        The AWS secret access key.
+
+    keyid (str, optional):
+        The AWS access key ID.
+
+    profile (str, optional):
+        The profile to use for AWS credentials.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt myminion boto3_ec2.modify_launch_template my-lt 3
+
+    .. versionadded:: 2.1.0
+    """
+    conn = _get_conn("ec2", region=region, key=key, keyid=keyid, profile=profile)
+    try:
+        resp = conn.modify_launch_template(
+            LaunchTemplateName=name, DefaultVersion=str(default_version)
         )
         return resp.get("LaunchTemplate", {})
     except ClientError as e:

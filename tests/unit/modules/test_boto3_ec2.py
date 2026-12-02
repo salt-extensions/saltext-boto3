@@ -87,6 +87,119 @@ def test_create_launch_template_client_error(conn, client_error):
     assert "error" in result
 
 
+def test_create_launch_template_positional_args_still_work(conn):
+    conn.create_launch_template.return_value = {"LaunchTemplate": {}}
+    boto3_ec2.create_launch_template("my-lt", "ami-123", "t3.medium", user_data="hi")
+    kwargs = conn.create_launch_template.call_args.kwargs
+    assert kwargs["LaunchTemplateData"] == {
+        "ImageId": "ami-123",
+        "InstanceType": "t3.medium",
+        "UserData": "aGk=",
+    }
+    assert "TagSpecifications" not in kwargs
+    assert "VersionDescription" not in kwargs
+
+
+def test_create_launch_template_without_ami(conn):
+    conn.create_launch_template.return_value = {"LaunchTemplate": {"LaunchTemplateId": "lt-1"}}
+    imds = {"HttpTokens": "required", "HttpPutResponseHopLimit": 2}
+    instance_tags = [{"ResourceType": "instance", "Tags": [{"Key": "a", "Value": "b"}]}]
+    boto3_ec2.create_launch_template(
+        "my-lt",
+        metadata_options=imds,
+        security_groups=["sg-1"],
+        tag_specifications=instance_tags,
+        launch_template_data={"KeyName": "raw-key", "SecurityGroupIds": ["sg-raw"]},
+        version_description="v1",
+        tags={"team": "infra", "n": 1},
+    )
+    kwargs = conn.create_launch_template.call_args.kwargs
+    assert kwargs["LaunchTemplateData"] == {
+        "KeyName": "raw-key",
+        "SecurityGroupIds": ["sg-1"],
+        "MetadataOptions": imds,
+        "TagSpecifications": instance_tags,
+    }
+    assert kwargs["VersionDescription"] == "v1"
+    assert kwargs["TagSpecifications"] == [
+        {
+            "ResourceType": "launch-template",
+            "Tags": [{"Key": "team", "Value": "infra"}, {"Key": "n", "Value": "1"}],
+        }
+    ]
+
+
+def test_create_launch_template_version(conn):
+    conn.create_launch_template_version.return_value = {
+        "LaunchTemplateVersion": {"VersionNumber": 2}
+    }
+    result = boto3_ec2.create_launch_template_version(
+        "my-lt",
+        metadata_options={"HttpTokens": "required"},
+        source_version=1,
+        version_description="imds",
+    )
+    assert result == {"VersionNumber": 2}
+    conn.create_launch_template_version.assert_called_once_with(
+        LaunchTemplateName="my-lt",
+        LaunchTemplateData={"MetadataOptions": {"HttpTokens": "required"}},
+        VersionDescription="imds",
+        SourceVersion="1",
+    )
+
+
+def test_create_launch_template_version_client_error(conn, client_error):
+    conn.create_launch_template_version.side_effect = client_error(
+        "InvalidLaunchTemplateName.NotFoundException", "CreateLaunchTemplateVersion"
+    )
+    result = boto3_ec2.create_launch_template_version("my-lt", instance_type="t3.medium")
+    assert "error" in result
+
+
+def test_describe_launch_template_versions(conn):
+    paginator = conn.get_paginator.return_value
+    paginator.paginate.return_value = [
+        {"LaunchTemplateVersions": [{"VersionNumber": 2}]},
+        {"LaunchTemplateVersions": [{"VersionNumber": 1}]},
+    ]
+    result = boto3_ec2.describe_launch_template_versions("my-lt", versions=["$Default", 1])
+    assert result == [{"VersionNumber": 2}, {"VersionNumber": 1}]
+    conn.get_paginator.assert_called_once_with("describe_launch_template_versions")
+    paginator.paginate.assert_called_once_with(
+        LaunchTemplateName="my-lt", Versions=["$Default", "1"]
+    )
+
+
+def test_describe_launch_template_versions_all(conn):
+    conn.get_paginator.return_value.paginate.return_value = [{"LaunchTemplateVersions": []}]
+    assert boto3_ec2.describe_launch_template_versions("my-lt") == []
+    conn.get_paginator.return_value.paginate.assert_called_once_with(LaunchTemplateName="my-lt")
+
+
+def test_describe_launch_template_versions_client_error(conn, client_error):
+    conn.get_paginator.return_value.paginate.side_effect = client_error(
+        "InvalidLaunchTemplateName.NotFoundException", "DescribeLaunchTemplateVersions"
+    )
+    result = boto3_ec2.describe_launch_template_versions("my-lt")
+    assert "error" in result
+
+
+def test_modify_launch_template(conn):
+    conn.modify_launch_template.return_value = {
+        "LaunchTemplate": {"LaunchTemplateName": "my-lt", "DefaultVersionNumber": 3}
+    }
+    result = boto3_ec2.modify_launch_template("my-lt", 3)
+    assert result["DefaultVersionNumber"] == 3
+    conn.modify_launch_template.assert_called_once_with(
+        LaunchTemplateName="my-lt", DefaultVersion="3"
+    )
+
+
+def test_modify_launch_template_client_error(conn, client_error):
+    conn.modify_launch_template.side_effect = client_error("Boom", "ModifyLaunchTemplate")
+    assert "error" in boto3_ec2.modify_launch_template("my-lt", 3)
+
+
 def test_delete_launch_template(conn):
     conn.delete_launch_template.return_value = {"LaunchTemplate": {"LaunchTemplateName": "my-lt"}}
     result = boto3_ec2.delete_launch_template("my-lt")

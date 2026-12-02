@@ -9,4 +9,5 @@ _________
 .. autosummary::
     :toctree:
 
+    boto3_launch_template
     boto3mod
