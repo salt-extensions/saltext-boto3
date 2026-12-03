@@ -2308,8 +2308,14 @@ def launch_template_present(
         The AMI ID to use. Leave unset for an EKS managed nodegroup that keeps its
         ``amiType``.
 
+        .. versionchanged:: 2.1.0
+            No longer needed to create the template.
+
     instance_type (str, optional):
         The instance type (e.g. ``t3.medium``).
+
+        .. versionchanged:: 2.1.0
+            No longer needed to create the template.
 
     key_name (str, optional):
         The name of the key pair.
@@ -2327,21 +2333,33 @@ def launch_template_present(
         Instance metadata options in EC2 API form, e.g.
         ``{"HttpTokens": "required", "HttpPutResponseHopLimit": 2}``.
 
+        .. versionadded:: 2.1.0
+
     tag_specifications (list, optional):
         Tags applied to resources launched from the template, in EC2 API form.
+
+        .. versionadded:: 2.1.0
 
     launch_template_data (dict, optional):
         Any other ``LaunchTemplateData`` keys, in EC2 API form. The arguments above
         override matching keys.
 
+        .. versionadded:: 2.1.0
+
     version_description (str, optional):
         A description for a version this state creates.
+
+        .. versionadded:: 2.1.0
 
     tags (dict, optional):
         Tags for the launch template itself, applied at creation.
 
+        .. versionadded:: 2.1.0
+
     set_default (bool, optional):
         Make a new version the default. Defaults to True.
+
+        .. versionadded:: 2.1.0
 
     region (str, optional):
         The AWS region to use.
