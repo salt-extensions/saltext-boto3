@@ -310,3 +310,198 @@ def test_absent_deletes_launch_config_when_requested(mock_salt):
         result = asg_state.absent("myasg", remove_lc=True)
     assert result["result"] is True
     assert result["changes"]["launch_config"]["deleted"] == "mylc"
+
+
+# --- launch template support -------------------------------------------------
+
+
+def _lt_existing(**overrides):
+    existing = {
+        "name": "myasg",
+        "launch_config_name": None,
+        "launch_template": {"name": "mylt", "id": "lt-0123", "version": "$Default"},
+        "new_instances_protected_from_scale_in": True,
+        "min_size": 0,
+        "max_size": 5,
+        "desired_capacity": 2,
+        "availability_zones": ["us-east-1a"],
+        "vpc_zone_identifier": ["subnet-1"],
+        "termination_policies": ["Default"],
+        "suspended_processes": ["AZRebalance"],
+        "scaling_policies": [],
+        "scheduled_actions": {},
+    }
+    existing.update(overrides)
+    return existing
+
+
+LT_ARGS = {
+    "name": "myasg",
+    "min_size": 0,
+    "max_size": 5,
+    "vpc_zone_identifier": ["subnet-1"],
+    "launch_template": {"name": "mylt", "version": "$Default"},
+    "new_instances_protected_from_scale_in": True,
+    "suspended_processes": ["AZRebalance"],
+}
+
+
+def test_present_creates_with_launch_template(mock_salt):
+    create = MagicMock(return_value=True)
+    salt_map = _with_defaults(
+        {
+            "boto3_asg.get_config": MagicMock(side_effect=[{}, _lt_existing()]),
+            "boto3_asg.create": create,
+        }
+    )
+    with mock_salt(asg_state, salt_map):
+        result = asg_state.present(**LT_ARGS)
+    assert result["result"] is True
+    kwargs = create.call_args.kwargs
+    assert kwargs["launch_template"] == {"name": "mylt", "version": "$Default"}
+    assert kwargs["new_instances_protected_from_scale_in"] is True
+    args = create.call_args.args
+    assert args[1] is None  # launch_config_name
+    assert args[2] is None  # availability_zones
+
+
+def test_present_launch_template_in_sync(mock_salt):
+    """Only the given launch template keys are compared (id may be absent); AZs and desired
+    capacity aren't compared when not given."""
+    update = MagicMock()
+    salt_map = _with_defaults({"boto3_asg.get_config": _lt_existing(), "boto3_asg.update": update})
+    with mock_salt(asg_state, salt_map):
+        result = asg_state.present(**LT_ARGS)
+    assert result["result"] is True
+    assert not result["changes"]
+    update.assert_not_called()
+
+
+def test_present_launch_template_version_drift(mock_salt):
+    existing = _lt_existing(launch_template={"name": "mylt", "id": "lt-0123", "version": "3"})
+    update = MagicMock(return_value=(True, ""))
+    salt_map = _with_defaults(
+        {
+            "boto3_asg.get_config": MagicMock(side_effect=[existing, _lt_existing()]),
+            "boto3_asg.update": update,
+        }
+    )
+    with mock_salt(asg_state, salt_map):
+        result = asg_state.present(**LT_ARGS)
+    assert result["result"] is True
+    assert update.call_args.kwargs["launch_template"] == {"name": "mylt", "version": "$Default"}
+
+
+def test_present_scale_in_protection_drift_test_mode(mock_salt):
+    existing = _lt_existing(new_instances_protected_from_scale_in=False)
+    salt_map = _with_defaults({"boto3_asg.get_config": existing})
+    with mock_salt(asg_state, salt_map, test=True):
+        result = asg_state.present(**LT_ARGS)
+    assert result["result"] is None
+    assert result["changes"]["old"]["new_instances_protected_from_scale_in"] is False
+    assert result["changes"]["new"]["new_instances_protected_from_scale_in"] is True
+
+
+def test_present_switch_to_launch_template_keeps_old_launch_config(mock_salt):
+    existing = _lt_existing(launch_config_name="oldlc", launch_template=None)
+    delete_lc = MagicMock(return_value=True)
+    salt_map = _with_defaults(
+        {
+            "boto3_asg.get_config": MagicMock(side_effect=[existing, _lt_existing()]),
+            "boto3_asg.update": MagicMock(return_value=(True, "")),
+            "boto3_asg.delete_launch_configuration": delete_lc,
+        }
+    )
+    with mock_salt(asg_state, salt_map):
+        result = asg_state.present(**LT_ARGS)
+    assert result["result"] is True
+    delete_lc.assert_not_called()
+
+
+def test_present_launch_config_and_template_mutually_exclusive(mock_salt):
+    with mock_salt(asg_state, _with_defaults({})):
+        with pytest.raises(SaltInvocationError, match="mutually exclusive"):
+            asg_state.present(launch_config_name="mylc", **LT_ARGS)
+
+
+def test_present_requires_launch_config_or_template(mock_salt):
+    with mock_salt(asg_state, _with_defaults({})):
+        with pytest.raises(SaltInvocationError, match="launch_config_name or launch_template"):
+            asg_state.present(name="myasg", min_size=0, max_size=5)
+
+
+def test_present_requires_min_and_max_size(mock_salt):
+    with mock_salt(asg_state, _with_defaults({})):
+        with pytest.raises(SaltInvocationError, match="min_size and max_size"):
+            asg_state.present(name="myasg", launch_template={"name": "mylt"})
+
+
+def test_present_switch_back_to_launch_config_does_not_delete_none(mock_salt):
+    existing = _lt_existing()  # launch_config_name is None
+    delete_lc = MagicMock(return_value=True)
+    salt_map = _with_defaults(
+        {
+            "boto3_asg.get_config": MagicMock(
+                side_effect=[
+                    existing,
+                    _lt_existing(launch_config_name="newlc", launch_template=None),
+                ]
+            ),
+            "boto3_asg.update": MagicMock(return_value=(True, "")),
+            "boto3_asg.delete_launch_configuration": delete_lc,
+        }
+    )
+    with mock_salt(asg_state, salt_map):
+        result = asg_state.present(name="myasg", launch_config_name="newlc", min_size=0, max_size=5)
+    assert result["result"] is True
+    delete_lc.assert_not_called()
+
+
+def test_present_launch_template_requires_name_or_id(mock_salt):
+    with mock_salt(asg_state, _with_defaults({})):
+        with pytest.raises(SaltInvocationError, match="name or an id"):
+            asg_state.present(
+                name="myasg", min_size=0, max_size=5, launch_template={"version": "1"}
+            )
+
+
+def test_present_launch_config_dict_and_template_mutually_exclusive(mock_salt):
+    with mock_salt(asg_state, _with_defaults({})):
+        with pytest.raises(SaltInvocationError, match="mutually exclusive"):
+            asg_state.present(launch_config=[{"instance_type": "t3.micro"}], **LT_ARGS)
+
+
+def test_present_integer_version_is_not_drift(mock_salt):
+    existing = _lt_existing(launch_template={"name": "mylt", "id": "lt-0123", "version": "3"})
+    update = MagicMock()
+    salt_map = _with_defaults({"boto3_asg.get_config": existing, "boto3_asg.update": update})
+    args = {**LT_ARGS, "launch_template": {"name": "mylt", "version": 3}}
+    with mock_salt(asg_state, salt_map):
+        result = asg_state.present(**args)
+    assert not result["changes"]
+    update.assert_not_called()
+
+
+def test_present_launch_template_drift_test_mode_changes(mock_salt):
+    existing = _lt_existing(launch_template={"name": "mylt", "id": "lt-0123", "version": "2"})
+    salt_map = _with_defaults({"boto3_asg.get_config": existing})
+    with mock_salt(asg_state, salt_map, test=True):
+        result = asg_state.present(**LT_ARGS)
+    assert result["result"] is None
+    assert result["changes"]["old"]["launch_template"] == {"name": "mylt", "version": "2"}
+    assert result["changes"]["new"]["launch_template"] == {"name": "mylt", "version": "$Default"}
+
+
+def test_present_launch_template_json_string(mock_salt):
+    salt_map = _with_defaults({"boto3_asg.get_config": _lt_existing()})
+    args = {**LT_ARGS, "launch_template": '{"name": "mylt", "version": "$Default"}'}
+    with mock_salt(asg_state, salt_map):
+        result = asg_state.present(**args)
+    assert result["result"] is True
+    assert not result["changes"]
+
+
+def test_present_launch_template_invalid_string(mock_salt):
+    with mock_salt(asg_state, _with_defaults({})):
+        with pytest.raises(SaltInvocationError, match="launch_template"):
+            asg_state.present(name="myasg", min_size=0, max_size=5, launch_template="mylt")

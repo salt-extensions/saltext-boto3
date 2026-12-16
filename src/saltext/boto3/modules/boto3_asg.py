@@ -174,6 +174,19 @@ def _asg_to_config(asg, policies, actions):
     ret["health_check_period"] = asg.get("HealthCheckGracePeriod")
     ret["health_check_type"] = asg.get("HealthCheckType")
     ret["launch_config_name"] = asg.get("LaunchConfigurationName")
+    launch_template = asg.get("LaunchTemplate")
+    ret["launch_template"] = (
+        {
+            "name": launch_template.get("LaunchTemplateName"),
+            "id": launch_template.get("LaunchTemplateId"),
+            "version": launch_template.get("Version"),
+        }
+        if launch_template
+        else None
+    )
+    ret["new_instances_protected_from_scale_in"] = asg.get(
+        "NewInstancesProtectedFromScaleIn", False
+    )
     ret["load_balancers"] = asg.get("LoadBalancerNames", [])
     ret["max_size"] = asg.get("MaxSize")
     ret["min_size"] = asg.get("MinSize")
@@ -308,6 +321,42 @@ def _tags_kwarg(tags, asg_name):
     return out
 
 
+def _launch_template_kwarg(launch_template):
+    """
+    Build the boto3 ``LaunchTemplate`` specification from the state-style dict
+    ``{"name" | "id": ..., "version": ...}``. Returns ``None`` when neither
+    ``name`` nor ``id`` is given.
+    """
+    if not launch_template:
+        return None
+    spec = {}
+    if launch_template.get("id"):
+        spec["LaunchTemplateId"] = launch_template["id"]
+    elif launch_template.get("name"):
+        spec["LaunchTemplateName"] = launch_template["name"]
+    else:
+        return None
+    if launch_template.get("version") is not None:
+        spec["Version"] = str(launch_template["version"])
+    return spec
+
+
+def _validate_launch_source(launch_config_name, launch_template):
+    """
+    Return an error message unless exactly one of ``launch_config_name`` and
+    ``launch_template`` (with a ``name`` or ``id``) is given, else ``None``.
+    """
+    if launch_config_name and launch_template:
+        return "launch_config_name and launch_template are mutually exclusive"
+    if launch_template:
+        if _launch_template_kwarg(launch_template) is None:
+            return "launch_template requires a name or an id"
+        return None
+    if not launch_config_name:
+        return "one of launch_config_name or launch_template is required"
+    return None
+
+
 def _create_kwargs(
     name,
     launch_config_name,
@@ -323,6 +372,8 @@ def _create_kwargs(
     vpc_zone_identifier,
     tags,
     termination_policies,
+    launch_template=None,
+    new_instances_protected_from_scale_in=None,
 ):
     """
     Map the legacy create/update kwargs to boto3 CreateAutoScalingGroup
@@ -356,15 +407,24 @@ def _create_kwargs(
         if tag_list is None:
             return None
         kwargs["Tags"] = tag_list
+    _add_launch_template_kwargs(kwargs, launch_template, new_instances_protected_from_scale_in)
     return kwargs
+
+
+def _add_launch_template_kwargs(kwargs, launch_template, new_instances_protected_from_scale_in):
+    spec = _launch_template_kwarg(launch_template)
+    if spec is not None:
+        kwargs["LaunchTemplate"] = spec
+    if new_instances_protected_from_scale_in is not None:
+        kwargs["NewInstancesProtectedFromScaleIn"] = bool(new_instances_protected_from_scale_in)
 
 
 def create(
     name,
-    launch_config_name,
-    availability_zones,
-    min_size,
-    max_size,
+    launch_config_name=None,
+    availability_zones=None,
+    min_size=None,
+    max_size=None,
     desired_capacity=None,
     load_balancers=None,
     default_cooldown=None,
@@ -383,6 +443,8 @@ def create(
     key=None,
     keyid=None,
     profile=None,
+    launch_template=None,
+    new_instances_protected_from_scale_in=None,
 ):
     """
     Create an autoscale group.
@@ -392,15 +454,25 @@ def create(
 
     launch_config_name (str):
         The name of the launch configuration to use for the autoscaling group.
+        Mutually exclusive with ``launch_template``; one of them is required.
 
-    availability_zones (list):
-        A list of availability zones for the autoscaling group.
+        .. versionchanged:: 2.2.0
+
+            Optional when ``launch_template`` is given.
+
+    availability_zones (list, optional):
+        A list of availability zones for the autoscaling group. Not needed when
+        ``vpc_zone_identifier`` is given.
+
+        .. versionchanged:: 2.2.0
+
+            Optional.
 
     min_size (int):
-        The minimum size of the autoscaling group.
+        The minimum size of the autoscaling group. Required.
 
     max_size (int):
-        The maximum size of the autoscaling group.
+        The maximum size of the autoscaling group. Required.
 
     desired_capacity (int, optional):
         The desired capacity of the autoscaling group.
@@ -456,11 +528,24 @@ def create(
     profile (str, optional):
         The profile to use for AWS credentials.
 
+    launch_template (dict, optional):
+        The launch template for the group, as ``{"name": ..., "version": ...}`` or
+        ``{"id": ..., "version": ...}`` (``version`` is optional, e.g. ``"$Default"``,
+        ``"$Latest"`` or a number). Mutually exclusive with ``launch_config_name``.
+
+        .. versionadded:: 2.2.0
+
+    new_instances_protected_from_scale_in (bool, optional):
+        Whether new instances are protected from scale-in.
+
+        .. versionadded:: 2.2.0
+
     CLI Example:
 
     .. code-block:: bash
 
         salt myminion boto3_asg.create myasg mylc '["us-east-1a", "us-east-1e"]' 1 10
+        salt myminion boto3_asg.create myasg min_size=0 max_size=5 vpc_zone_identifier='["subnet-1"]' launch_template='{"name": "mylt", "version": "$Default"}'
     """
     availability_zones = _maybe_json(availability_zones)
     load_balancers = _maybe_json(load_balancers)
@@ -469,6 +554,14 @@ def create(
     termination_policies = _maybe_json(termination_policies)
     suspended_processes = _maybe_json(suspended_processes)
     scheduled_actions = _maybe_json(scheduled_actions)
+    launch_template = _maybe_json(launch_template)
+
+    error = _validate_launch_source(launch_config_name, launch_template)
+    if error is None and (min_size is None or max_size is None):
+        error = "min_size and max_size are required"
+    if error:
+        log.error("Cannot create ASG %s: %s", name, error)
+        return False
 
     kwargs = _create_kwargs(
         name,
@@ -485,6 +578,8 @@ def create(
         vpc_zone_identifier,
         tags,
         termination_policies,
+        launch_template=launch_template,
+        new_instances_protected_from_scale_in=new_instances_protected_from_scale_in,
     )
     if kwargs is None:
         return False
@@ -513,10 +608,10 @@ def create(
 
 def update(
     name,
-    launch_config_name,
-    availability_zones,
-    min_size,
-    max_size,
+    launch_config_name=None,
+    availability_zones=None,
+    min_size=None,
+    max_size=None,
     desired_capacity=None,
     load_balancers=None,
     default_cooldown=None,
@@ -535,6 +630,8 @@ def update(
     key=None,
     keyid=None,
     profile=None,
+    launch_template=None,
+    new_instances_protected_from_scale_in=None,
 ):
     """
     Update an autoscale group.
@@ -544,15 +641,26 @@ def update(
 
     launch_config_name (str):
         The name of the launch configuration to use for the autoscaling group.
+        Mutually exclusive with ``launch_template``. Omit both to leave the
+        group's launch source unchanged.
 
-    availability_zones (list):
-        A list of availability zones for the autoscaling group.
+        .. versionchanged:: 2.2.0
 
-    min_size (int):
-        The minimum size of the autoscaling group.
+            Optional when ``launch_template`` is given.
 
-    max_size (int):
-        The maximum size of the autoscaling group.
+    availability_zones (list, optional):
+        A list of availability zones for the autoscaling group. Not needed when
+        ``vpc_zone_identifier`` is given.
+
+        .. versionchanged:: 2.2.0
+
+            Optional.
+
+    min_size (int, optional):
+        The minimum size of the autoscaling group. Left unchanged when omitted.
+
+    max_size (int, optional):
+        The maximum size of the autoscaling group. Left unchanged when omitted.
 
     desired_capacity (int, optional):
         The desired capacity of the autoscaling group.
@@ -608,6 +716,17 @@ def update(
     profile (str, optional):
         The profile to use for AWS credentials.
 
+    launch_template (dict, optional):
+        The launch template for the group, as ``{"name": ..., "version": ...}`` or
+        ``{"id": ..., "version": ...}``. Mutually exclusive with ``launch_config_name``.
+
+        .. versionadded:: 2.2.0
+
+    new_instances_protected_from_scale_in (bool, optional):
+        Whether new instances are protected from scale-in.
+
+        .. versionadded:: 2.2.0
+
     CLI Example:
 
     .. code-block:: bash
@@ -621,6 +740,12 @@ def update(
     termination_policies = _maybe_json(termination_policies)
     suspended_processes = _maybe_json(suspended_processes)
     scheduled_actions = _maybe_json(scheduled_actions)
+    launch_template = _maybe_json(launch_template)
+
+    if launch_config_name and launch_template:
+        return False, "launch_config_name and launch_template are mutually exclusive"
+    if launch_template and _launch_template_kwarg(launch_template) is None:
+        return False, "launch_template requires a name or an id"
 
     conn = _get_conn("autoscaling", region=region, key=key, keyid=keyid, profile=profile)
     if not conn:
@@ -678,6 +803,8 @@ def update(
             placement_group,
             vpc_zone_identifier,
             termination_policies,
+            launch_template=launch_template,
+            new_instances_protected_from_scale_in=new_instances_protected_from_scale_in,
         )
         conn.update_auto_scaling_group(**update_kwargs)
 
@@ -738,6 +865,8 @@ def _update_kwargs(
     placement_group,
     vpc_zone_identifier,
     termination_policies,
+    launch_template=None,
+    new_instances_protected_from_scale_in=None,
 ):
     mapping = [
         ("AutoScalingGroupName", name),
@@ -761,6 +890,7 @@ def _update_kwargs(
         )
     if termination_policies:
         kwargs["TerminationPolicies"] = termination_policies
+    _add_launch_template_kwargs(kwargs, launch_template, new_instances_protected_from_scale_in)
     return kwargs
 
 

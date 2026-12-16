@@ -200,6 +200,7 @@ Overriding the alarm values on the resource:
 
 import copy
 import hashlib
+import json
 import logging
 
 import salt.utils.stringutils
@@ -222,10 +223,10 @@ def __virtual__():
 
 def present(
     name,
-    launch_config_name,
-    availability_zones,
-    min_size,
-    max_size,
+    launch_config_name=None,
+    availability_zones=None,
+    min_size=None,
+    max_size=None,
     launch_config=None,
     desired_capacity=None,
     load_balancers=None,
@@ -253,6 +254,8 @@ def present(
     notification_arn_from_pillar="boto_asg_notification_arn",
     notification_types=None,
     notification_types_from_pillar="boto_asg_notification_types",
+    launch_template=None,
+    new_instances_protected_from_scale_in=None,
 ):
     """
     Ensure the autoscale group exists.
@@ -263,7 +266,12 @@ def present(
     launch_config_name (string)
         Name of the launch config to use for the group.  Or, if
         ``launch_config`` is specified, this will be the launch config
-        name's prefix.  (see below)
+        name's prefix.  (see below)  Mutually exclusive with
+        ``launch_template``; one of them is required.
+
+        .. versionchanged:: 2.2.0
+
+            Optional when ``launch_template`` is given.
 
     launch_config (dict)
         A dictionary of launch config attributes.  If specified, a
@@ -292,13 +300,19 @@ def present(
                   - my_sec_group_02
 
     availability_zones (list)
-        List of availability zones for the group.
+        List of availability zones for the group. Not needed when
+        ``vpc_zone_identifier`` or ``subnet_names`` is given; when omitted it is
+        not compared, so subnet-based groups don't drift.
+
+        .. versionchanged:: 2.2.0
+
+            Optional.
 
     min_size (int)
-        Minimum size of the group.
+        Minimum size of the group. Required.
 
     max_size (int)
-        Maximum size of the group.
+        Maximum size of the group. Required.
 
     desired_capacity (int)
         The desired capacity of the group.
@@ -441,11 +455,59 @@ def present(
         name of the pillar dict that contains ``notifcation_types`` settings.
         ``notification_types`` defined for this specific state will override those
         from the pillar.
+
+    launch_template (dict)
+        The launch template for the group instead of a launch configuration:
+        ``name`` or ``id``, and optionally ``version`` (e.g. ``$Default``,
+        ``$Latest`` or a version number). Only the given keys are compared with
+        the group's current launch template. Mutually exclusive with
+        ``launch_config_name`` and ``launch_config``.
+
+        .. versionadded:: 2.2.0
+
+        .. code-block:: yaml
+
+            my_asg:
+              boto3_asg.present:
+                - launch_template:
+                    name: my-launch-template
+                    version: $Default
+                - min_size: 0
+                - max_size: 10
+                - vpc_zone_identifier:
+                  - subnet-0123456789abcdef0
+                - new_instances_protected_from_scale_in: true
+                - suspended_processes:
+                  - AZRebalance
+
+    new_instances_protected_from_scale_in (bool)
+        Whether instances the group launches are protected from scale-in.
+
+        .. versionadded:: 2.2.0
     """
     if vpc_zone_identifier and subnet_names:
         raise SaltInvocationError(
             "vpc_zone_identifier and subnet_names are mutually exclusive options."
         )
+    if isinstance(launch_template, str):
+        try:
+            launch_template = json.loads(launch_template)
+        except ValueError as exc:
+            raise SaltInvocationError(
+                f"launch_template must be a dict or a JSON object string: {exc}"
+            ) from exc
+    if launch_template is not None and not isinstance(launch_template, dict):
+        raise SaltInvocationError("launch_template must be a dict.")
+    if launch_template and (launch_config_name or launch_config):
+        raise SaltInvocationError(
+            "launch_template and launch_config_name/launch_config are mutually exclusive options."
+        )
+    if not launch_template and not launch_config_name:
+        raise SaltInvocationError("One of launch_config_name or launch_template is required.")
+    if launch_template and not (launch_template.get("name") or launch_template.get("id")):
+        raise SaltInvocationError("launch_template requires a name or an id.")
+    if min_size is None or max_size is None:
+        raise SaltInvocationError("min_size and max_size are required.")
     ret = {"name": name, "result": True, "comment": "", "changes": {}}
     if subnet_names:
         vpc_zone_identifier = []
@@ -586,6 +648,8 @@ def present(
             key,
             keyid,
             profile,
+            launch_template=launch_template,
+            new_instances_protected_from_scale_in=new_instances_protected_from_scale_in,
         )
         if created:
             ret["changes"]["old"] = None
@@ -621,7 +685,19 @@ def present(
             "suspended_processes": suspended_processes,
             "scaling_policies": scaling_policies,
             "scheduled_actions": scheduled_actions,
+            "launch_template": _launch_template_spec(launch_template),
+            "new_instances_protected_from_scale_in": new_instances_protected_from_scale_in,
         }
+        # Compare only the launch template keys the caller gave (AWS also reports
+        # the id/name the caller didn't specify).
+        asg_view = dict(asg)
+        if launch_template and "launch_template" in asg_view:
+            current_template = asg_view["launch_template"] or {}
+            asg_view["launch_template"] = (
+                {k: current_template.get(k) for k in config["launch_template"]}
+                if current_template
+                else None
+            )
         # ensure that we reset termination_policies to default if none are specified
         if not termination_policies:
             config["termination_policies"] = ["Default"]
@@ -649,8 +725,8 @@ def present(
             if value is None:
                 continue
             value = boto3mod.ordered(value)
-            if asg_property in asg:
-                _value = boto3mod.ordered(asg[asg_property])
+            if asg_property in asg_view:
+                _value = boto3mod.ordered(asg_view[asg_property])
                 if not value == _value:
                     log.debug("%s asg_property differs from %s", value, _value)
                     proposed.setdefault("old", {}).update({asg_property: _value})
@@ -694,8 +770,17 @@ def present(
                 key=key,
                 keyid=keyid,
                 profile=profile,
+                launch_template=launch_template,
+                new_instances_protected_from_scale_in=new_instances_protected_from_scale_in,
             )
-            if asg["launch_config_name"] != launch_config_name:
+            # Only rotate (delete the replaced) launch configuration when the group used one
+            # and keeps using launch configurations; switching to or from a launch template
+            # leaves launch configurations alone.
+            if (
+                launch_config_name
+                and asg.get("launch_config_name")
+                and asg["launch_config_name"] != launch_config_name
+            ):
                 # delete the old launch_config_name
                 deleted = __salt__["boto3_asg.delete_launch_configuration"](
                     asg["launch_config_name"],
@@ -734,6 +819,19 @@ def present(
     if not _ret["result"]:
         ret["result"] = _ret["result"]
     return ret
+
+
+def _launch_template_spec(launch_template):
+    """
+    Normalize a ``launch_template`` argument to the keys given, with the
+    version as a string, matching ``boto3_asg.get_config``'s shape.
+    """
+    if not launch_template:
+        return None
+    spec = {k: launch_template[k] for k in ("name", "id") if launch_template.get(k)}
+    if launch_template.get("version") is not None:
+        spec["version"] = str(launch_template["version"])
+    return spec
 
 
 def _determine_termination_policies(termination_policies, termination_policies_from_pillar):

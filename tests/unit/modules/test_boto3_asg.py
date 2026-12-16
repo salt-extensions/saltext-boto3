@@ -508,3 +508,200 @@ def test_get_cloud_init_mime_contains_sections():
     )
     assert "x-shellscript" in result
     assert "cloud-config" in result
+
+
+# --- launch template support -------------------------------------------------
+
+
+def _lt_asg(**overrides):
+    asg = {
+        "AutoScalingGroupName": "myasg",
+        "AvailabilityZones": ["us-east-1a"],
+        "LaunchTemplate": {
+            "LaunchTemplateId": "lt-0123",
+            "LaunchTemplateName": "mylt",
+            "Version": "$Default",
+        },
+        "NewInstancesProtectedFromScaleIn": True,
+        "MaxSize": 5,
+        "MinSize": 0,
+        "DesiredCapacity": 0,
+        "VPCZoneIdentifier": "subnet-1",
+    }
+    asg.update(overrides)
+    return asg
+
+
+def test_get_config_launch_template_and_protection(conn):
+    conn.describe_auto_scaling_groups.return_value = {"AutoScalingGroups": [_lt_asg()]}
+    conn.describe_policies.return_value = {"ScalingPolicies": []}
+    conn.describe_scheduled_actions.return_value = {"ScheduledUpdateGroupActions": []}
+    cfg = boto3_asg.get_config("myasg")
+    assert cfg["launch_template"] == {"name": "mylt", "id": "lt-0123", "version": "$Default"}
+    assert cfg["launch_config_name"] is None
+    assert cfg["new_instances_protected_from_scale_in"] is True
+
+
+def test_get_config_launch_configuration_has_no_launch_template(conn):
+    asg = _lt_asg(LaunchConfigurationName="mylc")
+    del asg["LaunchTemplate"]
+    del asg["NewInstancesProtectedFromScaleIn"]
+    conn.describe_auto_scaling_groups.return_value = {"AutoScalingGroups": [asg]}
+    conn.describe_policies.return_value = {"ScalingPolicies": []}
+    conn.describe_scheduled_actions.return_value = {"ScheduledUpdateGroupActions": []}
+    cfg = boto3_asg.get_config("myasg")
+    assert cfg["launch_template"] is None
+    assert cfg["new_instances_protected_from_scale_in"] is False
+
+
+def test_create_with_launch_template_by_name(conn):
+    assert (
+        boto3_asg.create(
+            name="myasg",
+            min_size=0,
+            max_size=5,
+            vpc_zone_identifier=["subnet-1"],
+            launch_template={"name": "mylt", "version": "$Default"},
+            new_instances_protected_from_scale_in=True,
+        )
+        is True
+    )
+    kwargs = conn.create_auto_scaling_group.call_args.kwargs
+    assert kwargs["LaunchTemplate"] == {"LaunchTemplateName": "mylt", "Version": "$Default"}
+    assert kwargs["NewInstancesProtectedFromScaleIn"] is True
+    assert "LaunchConfigurationName" not in kwargs
+    assert "AvailabilityZones" not in kwargs
+    assert "DesiredCapacity" not in kwargs
+    assert kwargs["VPCZoneIdentifier"] == "subnet-1"
+
+
+def test_create_with_launch_template_by_id(conn):
+    assert (
+        boto3_asg.create(
+            name="myasg",
+            min_size=0,
+            max_size=5,
+            launch_template={"id": "lt-0123"},
+        )
+        is True
+    )
+    kwargs = conn.create_auto_scaling_group.call_args.kwargs
+    assert kwargs["LaunchTemplate"] == {"LaunchTemplateId": "lt-0123"}
+
+
+def test_create_rejects_launch_config_and_template_together(conn):
+    assert (
+        boto3_asg.create(
+            name="myasg",
+            launch_config_name="mylc",
+            min_size=0,
+            max_size=5,
+            launch_template={"name": "mylt"},
+        )
+        is False
+    )
+    conn.create_auto_scaling_group.assert_not_called()
+
+
+def test_create_requires_launch_config_or_template(conn):
+    assert boto3_asg.create(name="myasg", min_size=0, max_size=5) is False
+    conn.create_auto_scaling_group.assert_not_called()
+
+
+def test_create_rejects_launch_template_without_name_or_id(conn):
+    assert (
+        boto3_asg.create(name="myasg", min_size=0, max_size=5, launch_template={"version": "1"})
+        is False
+    )
+    conn.create_auto_scaling_group.assert_not_called()
+
+
+def _update_conn(conn):
+    conn.describe_tags.return_value = {"Tags": []}
+    conn.describe_policies.return_value = {"ScalingPolicies": []}
+    conn.describe_scheduled_actions.return_value = {"ScheduledUpdateGroupActions": []}
+
+
+def test_update_with_launch_template_and_protection(conn):
+    _update_conn(conn)
+    ok, msg = boto3_asg.update(
+        name="myasg",
+        min_size=0,
+        max_size=5,
+        vpc_zone_identifier=["subnet-1"],
+        launch_template={"name": "mylt", "version": "$Default"},
+        new_instances_protected_from_scale_in=True,
+    )
+    assert (ok, msg) == (True, "")
+    kwargs = conn.update_auto_scaling_group.call_args.kwargs
+    assert kwargs["LaunchTemplate"] == {"LaunchTemplateName": "mylt", "Version": "$Default"}
+    assert kwargs["NewInstancesProtectedFromScaleIn"] is True
+    assert "LaunchConfigurationName" not in kwargs
+    assert "AvailabilityZones" not in kwargs
+
+
+def test_update_rejects_launch_config_and_template_together(conn):
+    _update_conn(conn)
+    ok, msg = boto3_asg.update(
+        name="myasg",
+        launch_config_name="mylc",
+        min_size=0,
+        max_size=5,
+        launch_template={"name": "mylt"},
+    )
+    assert ok is False
+    assert "mutually exclusive" in msg
+    conn.update_auto_scaling_group.assert_not_called()
+
+
+def test_update_omits_desired_capacity_when_none(conn):
+    """Callers that let another system own desired capacity (e.g. a fleeting runner) pass None."""
+    _update_conn(conn)
+    ok, _ = boto3_asg.update(name="myasg", min_size=0, max_size=5, launch_template={"name": "mylt"})
+    assert ok is True
+    assert "DesiredCapacity" not in conn.update_auto_scaling_group.call_args.kwargs
+
+
+def test_create_omits_desired_capacity_when_none(conn):
+    assert boto3_asg.create(name="myasg", min_size=0, max_size=5, launch_template={"name": "mylt"})
+    assert "DesiredCapacity" not in conn.create_auto_scaling_group.call_args.kwargs
+
+
+def test_update_resumes_all_then_suspends_listed(conn):
+    _update_conn(conn)
+    ok, _ = boto3_asg.update(
+        name="myasg",
+        min_size=0,
+        max_size=5,
+        launch_template={"name": "mylt"},
+        suspended_processes=["AZRebalance"],
+    )
+    assert ok is True
+    conn.resume_processes.assert_called_once_with(AutoScalingGroupName="myasg")
+    conn.suspend_processes.assert_called_once_with(
+        AutoScalingGroupName="myasg", ScalingProcesses=["AZRebalance"]
+    )
+    calls = [c[0] for c in conn.method_calls]
+    assert calls.index("resume_processes") < calls.index("suspend_processes")
+
+
+def test_create_requires_min_and_max(conn):
+    assert boto3_asg.create(name="myasg", launch_template={"name": "mylt"}, max_size=5) is False
+    conn.create_auto_scaling_group.assert_not_called()
+
+
+def test_update_rejects_launch_template_without_name_or_id(conn):
+    _update_conn(conn)
+    ok, msg = boto3_asg.update(
+        name="myasg", min_size=0, max_size=5, launch_template={"version": "1"}
+    )
+    assert ok is False
+    assert "name or an id" in msg
+    conn.update_auto_scaling_group.assert_not_called()
+
+
+def test_create_launch_template_integer_version_is_string(conn):
+    assert boto3_asg.create(
+        name="myasg", min_size=0, max_size=5, launch_template={"name": "mylt", "version": 3}
+    )
+    assert conn.create_auto_scaling_group.call_args.kwargs["LaunchTemplate"]["Version"] == "3"
